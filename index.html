@@ -119,6 +119,14 @@
   }
   button.secondary:hover { background: var(--code-bg); }
   .note { font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .followup-hint {
+    font-size: 14px;
+    color: var(--muted);
+    margin: -6px 0 16px;
+  }
+  .followup-hint.done {
+    color: var(--ok-text);
+  }
   details {
     margin-top: 16px;
     border-top: 1px solid var(--border);
@@ -154,6 +162,7 @@
   <h1 id="title">Mac Browser Check</h1>
   <p id="lead">Checking your browser…</p>
   <div id="status" class="status hidden"></div>
+  <p id="followup-hint" class="followup-hint hidden"></p>
   <div id="actions" class="actions hidden"></div>
   <p id="privacy" class="note">
     Records only technical browser and display properties (GPU name, screen size, audio latency, fonts, and codecs).
@@ -172,7 +181,7 @@
   // =========================================================================
   // Configuration (edit these before hosting)
   // =========================================================================
-  const PAGE_VERSION = "1.0.0";
+  const PAGE_VERSION = "1.1.0";
   const SCHEMA_VERSION = 1;
   const FONT_LIST_VERSION = "macos-2026.1";
 
@@ -243,6 +252,7 @@
     title: document.getElementById("title"),
     lead: document.getElementById("lead"),
     status: document.getElementById("status"),
+    followupHint: document.getElementById("followup-hint"),
     actions: document.getElementById("actions"),
     disclosure: document.getElementById("disclosure"),
     disclosureSummary: document.getElementById("disclosure-summary"),
@@ -253,6 +263,16 @@
     el.status.className = "status" + (kind ? " " + kind : "");
     el.status.innerHTML = html;
     el.status.classList.remove("hidden");
+  }
+
+  function setFollowupHint(text, done = false) {
+    if (!text) {
+      el.followupHint.textContent = "";
+      el.followupHint.className = "followup-hint hidden";
+      return;
+    }
+    el.followupHint.textContent = text;
+    el.followupHint.className = "followup-hint" + (done ? " done" : "");
   }
 
   function clearActions() {
@@ -758,25 +778,118 @@
     return { webgl, webgl2, webgpu };
   }
 
-  async function collectAudio(errors) {
+  // Must be called synchronously inside a user gesture handler so Chrome allows
+  // the AudioContext to enter the "running" state without playing any sound.
+  function startGestureAudioContext() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      const ctx = new AudioCtx();
+      let resumePromise = null;
+      if (ctx.state !== "running" && typeof ctx.resume === "function") {
+        try {
+          resumePromise = ctx.resume();
+        } catch (_) {}
+      }
+      return { ctx, resumePromise };
+    } catch (e) {
+      return { ctx: null, resumePromise: null, error: String(e) };
+    }
+  }
+
+  async function waitForAudioRunning(ctx, resumePromise, timeoutMs = 2500) {
+    if (resumePromise) {
+      try {
+        await Promise.race([resumePromise, sleep(timeoutMs)]);
+      } catch (_) {}
+    }
+    if (ctx.state === "running") return true;
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        ctx.removeEventListener("statechange", onState);
+        resolve(ok);
+      };
+      const onState = () => {
+        if (ctx.state === "running") finish(true);
+      };
+      ctx.addEventListener("statechange", onState);
+      setTimeout(() => finish(ctx.state === "running"), timeoutMs);
+    });
+  }
+
+  async function readGestureAudioContext(started) {
+    if (!started || !started.ctx) return null;
+    const { ctx, resumePromise } = started;
+    try {
+      await waitForAudioRunning(ctx, resumePromise, 2500);
+      // Let outputLatency settle after entering running state.
+      await sleep(600);
+      const outputLatencyReadings = [];
+      for (let i = 0; i < 3; i++) {
+        if (i > 0) await sleep(200);
+        outputLatencyReadings.push(typeof ctx.outputLatency === "number" ? ctx.outputLatency : null);
+      }
+      const settledOutputLatency = outputLatencyReadings[outputLatencyReadings.length - 1];
+      return {
+        sampleRate: ctx.sampleRate,
+        baseLatency: typeof ctx.baseLatency === "number" ? ctx.baseLatency : null,
+        outputLatency: settledOutputLatency,
+        outputLatencyReadings,
+        maxChannelCount: ctx.destination ? ctx.destination.maxChannelCount : null,
+        channelCount: ctx.destination ? ctx.destination.channelCount : null,
+        channelCountMode: ctx.destination ? ctx.destination.channelCountMode : null,
+        channelInterpretation: ctx.destination ? ctx.destination.channelInterpretation : null,
+        state: ctx.state,
+      };
+    } finally {
+      try { await ctx.close(); } catch (_) {}
+    }
+  }
+
+  function buildAudioFollowupRecord(mainRecord, audio) {
+    return {
+      meta: {
+        schemaVersion: SCHEMA_VERSION,
+        pageVersion: PAGE_VERSION,
+        recordId: mainRecord.meta.recordId,
+        kind: "audio-followup",
+        capturedAt: new Date().toISOString(),
+        label: mainRecord.meta.label || "",
+      },
+      audio,
+    };
+  }
+
+  async function collectAudio(errors, gestureAudio = null) {
     const out = { context: null, offlineRender: null };
 
     // Live AudioContext properties (same fields as Windows browser_check.mjs + channelCount)
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (AudioCtx) {
-        const ctx = new AudioCtx();
-        out.context = {
-          sampleRate: ctx.sampleRate,
-          baseLatency: typeof ctx.baseLatency === "number" ? ctx.baseLatency : null,
-          outputLatency: typeof ctx.outputLatency === "number" ? ctx.outputLatency : null,
-          maxChannelCount: ctx.destination ? ctx.destination.maxChannelCount : null,
-          channelCount: ctx.destination ? ctx.destination.channelCount : null,
-          channelCountMode: ctx.destination ? ctx.destination.channelCountMode : null,
-          channelInterpretation: ctx.destination ? ctx.destination.channelInterpretation : null,
-          state: ctx.state,
-        };
-        try { await ctx.close(); } catch (_) {}
+      if (gestureAudio) {
+        if (gestureAudio.error) {
+          errors.push({ section: "audio.context", message: gestureAudio.error });
+        } else {
+          out.context = await readGestureAudioContext(gestureAudio);
+        }
+      } else {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          out.context = {
+            sampleRate: ctx.sampleRate,
+            baseLatency: typeof ctx.baseLatency === "number" ? ctx.baseLatency : null,
+            outputLatency: typeof ctx.outputLatency === "number" ? ctx.outputLatency : null,
+            maxChannelCount: ctx.destination ? ctx.destination.maxChannelCount : null,
+            channelCount: ctx.destination ? ctx.destination.channelCount : null,
+            channelCountMode: ctx.destination ? ctx.destination.channelCountMode : null,
+            channelInterpretation: ctx.destination ? ctx.destination.channelInterpretation : null,
+            state: ctx.state,
+          };
+          try { await ctx.close(); } catch (_) {}
+        }
       }
     } catch (e) {
       errors.push({ section: "audio.context", message: String(e) });
@@ -1215,10 +1328,11 @@
     };
   }
 
-  async function collectFingerprint() {
+  async function collectFingerprint(options = {}) {
     const started = performance.now();
     const errors = [];
     const recordId = generateRecordId();
+    const gestureAudio = options.gestureAudio || null;
 
     const [
       identity,
@@ -1232,7 +1346,7 @@
     ] = await Promise.all([
       collectIdentity(errors),
       collectGraphics(errors),
-      collectAudio(errors),
+      collectAudio(errors, gestureAudio),
       collectCanvas(errors),
       collectVoices(errors),
       collectMediaDevices(errors),
@@ -1415,15 +1529,57 @@
   }
 
   // =========================================================================
+  // Optional post-send audio follow-up on first user gesture
+  // =========================================================================
+  function armAudioFollowup(mainRecord) {
+    setFollowupHint("One optional extra: click anywhere on this page to add your Mac\u2019s audio details.");
+    let triggered = false;
+
+    const onFirstGesture = () => {
+      if (triggered) return;
+      triggered = true;
+      window.removeEventListener("pointerdown", onFirstGesture, true);
+      window.removeEventListener("keydown", onFirstGesture, true);
+
+      const started = startGestureAudioContext();
+      if (!started || !started.ctx) {
+        setFollowupHint("");
+        return;
+      }
+
+      (async () => {
+        try {
+          const audio = await readGestureAudioContext(started);
+          if (!audio) {
+            setFollowupHint("");
+            return;
+          }
+          const followup = buildAudioFollowupRecord(mainRecord, audio);
+          await submitRecord(followup, SUBMIT);
+          setFollowupHint("Added, thank you.", true);
+          showDisclosure(JSON.stringify([mainRecord, followup], null, 2), "See what was sent");
+        } catch (_) {
+          // They are already done; hide the prompt rather than showing an error.
+          setFollowupHint("");
+        }
+      })();
+    };
+
+    window.addEventListener("pointerdown", onFirstGesture, true);
+    window.addEventListener("keydown", onFirstGesture, true);
+  }
+
+  // =========================================================================
   // Main flow
   // =========================================================================
-  async function runCaptureAndSubmit() {
+  async function runCaptureAndSubmit(gestureAudio = null) {
     clearActions();
+    setFollowupHint("");
     el.title.textContent = "Mac Browser Check";
     el.lead.textContent = "Reading your Mac\u2019s browser details \u2014 this takes a couple of seconds.";
     setStatus('<span class="spinner"></span>Collecting hardware and display properties\u2026');
 
-    const record = await collectFingerprint();
+    const record = await collectFingerprint({ gestureAudio });
 
     if (SUBMIT.mode === "copy") {
       showCopyFlow(record, "Your Mac\u2019s browser details are ready.");
@@ -1443,6 +1599,9 @@
       setStatus(`Submitted successfully${partsNote}. Record ID: <code>${record.meta.recordId.slice(0, 8)}</code>`, "ok");
       clearActions();
       showDisclosure(prettyJson, "See what was sent");
+      if (!gestureAudio) {
+        armAudioFollowup(record);
+      }
     } catch (e) {
       showCopyFlow(
         record,
@@ -1469,7 +1628,8 @@
       el.lead.textContent = "Click the button below to read your Mac\u2019s browser details and send them.";
       clearActions();
       addButton("Send browser details", () => {
-        runCaptureAndSubmit();
+        const gestureAudio = startGestureAudioContext();
+        runCaptureAndSubmit(gestureAudio);
       });
       return;
     }
@@ -1481,6 +1641,11 @@
   window.__captureApi = {
     detectMacChrome,
     collectFingerprint,
+    startGestureAudioContext,
+    readGestureAudioContext,
+    buildAudioFollowupRecord,
+    armAudioFollowup,
+    runCaptureAndSubmit,
     splitRecordForGoogleForm,
     submitRecord,
     SUBMIT,

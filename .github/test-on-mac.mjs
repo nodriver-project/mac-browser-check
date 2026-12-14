@@ -71,6 +71,32 @@ try {
     failed = 'no record JSON found on the page';
   }
   if (!/were sent/i.test(text)) failed = failed || 'the page did not report that the details were sent';
+
+  // The optional second step: one real click, then the page adds the audio details.
+  const send = (method, params) => new Promise((res) => {
+    const n = ++id;
+    pending.set(n, res);
+    ws.send(JSON.stringify({ id: n, method, params }));
+  });
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await send('Input.dispatchMouseEvent', { type, x: 200, y: 300, button: 'left', clickCount: 1 });
+  }
+  let after = '';
+  for (let i = 0; i < 20; i++) {
+    await sleep(500);
+    after = (await evaluate('document.body.innerText')) || '';
+    if (/Added, thank you/i.test(after)) break;
+  }
+  const all = await evaluate(`(() => {
+    const els = [...document.querySelectorAll('pre, textarea, code')];
+    let best = '';
+    for (const e of els) { const t = e.value || e.textContent || ''; if (t.length > best.length) best = t; }
+    return best;
+  })()`);
+  fs.writeFileSync(path.join(outDir, 'after-click.json'), all || '');
+  const m = /"outputLatencyReadings"\s*:\s*\[([^\]]*)\]/.exec(all || '');
+  console.log('after click:', /Added, thank you/i.test(after) ? 'page says added' : 'page did NOT say added', '| outputLatency readings:', m ? m[1].replace(/\s+/g, ' ') : 'none found', '| context state:', (/"state"\s*:\s*"running"/.test(all || '') ? 'running' : 'not running'));
+  if (!/Added, thank you/i.test(after)) failed = failed || 'the audio follow-up did not complete after a click';
   ws.close();
 } catch (e) {
   failed = String(e && e.message || e);
